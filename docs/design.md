@@ -20,14 +20,26 @@ mp3を、複数トラックの「beepコード」(周波数+タイミングの�
 
 ```
 mp3
- → (Rust) ffmpeg-mp3ラッパー or symphoniaでwav化
- → (Python/Demucs) ステム分離 → vocals.wav / drums.wav / bass.wav / other.wav
- → (Python/Basic Pitch) 各ステムをMIDI化(vocals/bass/otherのみ。drumsは対象外→下記「未確定点」参照)
- → (Rust) note events csvパース(crate: csv) → ポリフォニックのnote events取得
- → (Rust) 同時発音するnoteを複数の単声(モノフォニック)トラックへ割り当て(ボイス分離)
+ → (Python/Demucs, CPU固定) ステム分離 → vocals.wav / drums.wav / bass.wav / other.wav
+ → (Python/Basic Pitch) vocals/bass/otherをnote events csv化
+ → (Rust) csvパース → ポリフォニックのnote events取得
+ → (Rust) 同時発音するnoteを複数の単声(モノフォニック)トラックへ割り当て(ボイス分離、ステムごとに最大ボイス数の上限あり)
+ → (Python/librosa) drumsのビートトラッキング(BPM+拍位置) → (Rust) 16分音符単位のグリッド生成
+ → (Rust) vocals/bass/otherの各ノート開始時刻をビートグリッドへスナップ(テンポ量子化)
+ → (Python/librosa) drumsのオンセット検出+スペクトル重心で低域/高域2バンドに分類(パーカッション)
  → (Rust) トラックごとのnote eventsをJSON出力
  → (Rust) 各トラックを矩形波/正弦波で合成 → トラック別wav + 全トラックミックスwav
 ```
+
+### ドラム/パーカッション・テンポ量子化の追加(2026/07/26)
+
+- Basic Pitchは打楽器の音高推定に不向きなため、drumsステムは別経路で処理する
+  - `python/beat_track.py`: `librosa.beat.beat_track`でBPM・拍位置を検出
+  - `python/percussion.py`: オンセット検出+スペクトル重心の中央値を閾値に低域/高域2バンドへ分類(固定閾値だと曲によって全部同バンドに寄ることが実測で判明したため中央値による適応的閾値に変更)
+  - 低域=キック相当(100Hz固定)、高域=スネア/ハイハット相当(1200Hz固定)の短いクリック音としてビープ化。量子化はかけない(ドラム自体がテンポの基準のため)
+- vocals/bass/otherは検出タイミングにブレがあるため、drumsのビートグリッドにノート開始時刻をスナップして揃える(量子化解像度は16分音符単位がデフォルト、CLIで変更可)
+- 出力トラック数の調整: 各ステムのボイス分離に`--max-voices-{vocals,bass,other}`で上限を設定できるようにした。上限超過時は音高が最も近い既存ボイスへ強制マージする(ボイス分離アルゴリズム自体は据え置き、上限到達後の挙動だけ変更)
+- Apple SiliconのMPSバックエンドはhtdemucsの一部畳み込み層(出力チャンネル数65536超)を未サポートでエラーになるため、demucsは`-d cpu`で固定実行する(実機検証で判明)
 
 ## 出力フォーマット(JSON例)
 
@@ -56,7 +68,7 @@ mp3
 
 - 1ステムに複数の同時発音がある場合、`other_voice1`, `other_voice2`のようにボイス番号を付けて動的にトラックを増やす
 
-## リポジトリ構成案
+## リポジトリ構成
 
 ```
 mp3tobeep/
@@ -64,24 +76,26 @@ mp3tobeep/
   src/
     main.rs        CLIエントリ(clap)
     pipeline.rs     全体オーケストレーション
-    stems.rs        demucsサブプロセス呼び出し
+    stems.rs        demucsサブプロセス呼び出し(-d cpu固定)
     transcribe.rs    basic-pitchサブプロセス呼び出し+note events csvパース(csv crate)
-    voices.rs       ポリフォニック→モノフォニックのボイス分離
+    voices.rs       ポリフォニック→モノフォニックのボイス分離(max_voices対応)
+    beat.rs         ビートトラッキング呼び出し+グリッド生成+量子化
+    percussion.rs    パーカッション検出呼び出し+低域/高域振り分け
+    pyscript.rs     python_bin_dirからPythonプロジェクトルートを解決する共通ヘルパー
     synth.rs        矩形波/正弦波ビープ合成(hound使用)
     types.rs        Note/Track/BeepCode型定義
   python/
     requirements.txt   demucs, basic-pitch
-    (venvはuvで管理: uv venv / uv pip install -r requirements.txt)
+    beat_track.py      ビートトラッキング
+    percussion.py      オンセット検出+低域/高域分類
+    (venvはuvで管理: uv venv / uv pip install -r requirements.txt。setuptools<81に固定=新版でpkg_resourcesが分離されresampyがImportErrorになるため)
   docs/
     design.md
 ```
 
-## 未確定点(提案。要合意)
+## 検討したが不採用にした案
 
-1. **ドラムステムの扱い**: Basic Pitchは打楽器の音高推定には向かない(旋律/和声楽器向けモデル)。専用のドラム自動採譜は別のモデル体系が必要でスコープが広がる。
-   - 提案: まずドラムはビープ化の対象外とし、vocals/bass/otherの3ステムのみを旋律・和声パートとしてビープトラック化する。ドラムのビープ化(固定周波数のクリック音化等)は後続の拡張として切り離す
-2. **同時発音数(ボイス数)の上限**: 特に上限を設けず、実際に検出された音符数に応じて可変にトラックを生成する(`other_voice1`, `other_voice2`, ...と増えていく)。ただし理論上ボイス数が多い曲では出力トラックが増えすぎる可能性がある
-   - 提案: 上限は設けず可変生成。ただし極端に短い/小さい音符(ノイズ的な誤検出)は閾値でフィルタして誤ボイス発生を抑える
+- **ADTLib等の専用ドラム分類モデル導入**: kick/snare/hihatを個別検出できるが、依存(madmom/tensorflow)が古くApple Silicon+Python3.11でのビルド失敗リスクが高いため、まずlibrosaベースの低域/高域2分類(既存依存のみで実装可能)を採用
 
 ## 検証方法
 - 自動評価は困難なため、生成したビープ音wavを実際に聴いて元曲との対応(メロディ・和声の骨格が聴き取れるか)を人手で確認する

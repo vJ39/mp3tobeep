@@ -1,3 +1,5 @@
+use crate::beat::{build_beat_grid, detect_beats, quantize_track};
+use crate::percussion::detect_percussion;
 use crate::stems::separate_stems;
 use crate::synth::{mix_tracks, synthesize_track, write_wav, Waveform};
 use crate::transcribe::transcribe_stem;
@@ -6,6 +8,24 @@ use crate::voices::separate_voices;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
+/// 各ステムのボイス(単声トラック)数の上限
+pub struct VoiceLimits {
+    pub vocals: usize,
+    pub bass: usize,
+    pub other: usize,
+}
+
+impl VoiceLimits {
+    fn for_stem(&self, name: &str) -> Option<usize> {
+        match name {
+            "vocals" => Some(self.vocals),
+            "bass" => Some(self.bass),
+            "other" => Some(self.other),
+            _ => None,
+        }
+    }
+}
+
 pub struct PipelineConfig {
     pub input_mp3: PathBuf,
     pub out_dir: PathBuf,
@@ -13,6 +33,11 @@ pub struct PipelineConfig {
     pub python_bin_dir: PathBuf,
     pub sample_rate: u32,
     pub waveform: Waveform,
+    pub voice_limits: VoiceLimits,
+    /// ドラムのビートに他トラックのタイミングを合わせるか
+    pub quantize: bool,
+    /// テンポ量子化のグリッド分解能(1拍をいくつに分割するか)
+    pub quantize_subdivisions: u32,
 }
 
 pub fn run(config: &PipelineConfig) -> Result<BeepCode> {
@@ -33,9 +58,31 @@ pub fn run(config: &PipelineConfig) -> Result<BeepCode> {
             duration_sec = duration_sec.max(n.end_sec());
         }
 
-        let voices = separate_voices(notes);
+        let max_voices = config.voice_limits.for_stem(name);
+        let voices = separate_voices(notes, max_voices);
         tracks.extend(notes_to_tracks(name, voices));
     }
+
+    if config.quantize {
+        let beat_times = detect_beats(&config.python_bin_dir, &stems.drums, &work_dir)
+            .context("beat tracking failed")?;
+        let grid = build_beat_grid(&beat_times, config.quantize_subdivisions, duration_sec);
+        tracks = tracks.iter().map(|t| quantize_track(t, &grid)).collect();
+    }
+
+    let percussion = detect_percussion(&config.python_bin_dir, &stems.drums, &work_dir)
+        .context("percussion detection failed")?;
+    for n in percussion.low.iter().chain(percussion.high.iter()) {
+        duration_sec = duration_sec.max(n.end_sec());
+    }
+    tracks.push(Track {
+        name: "percussion_low".to_string(),
+        notes: percussion.low,
+    });
+    tracks.push(Track {
+        name: "percussion_high".to_string(),
+        notes: percussion.high,
+    });
 
     let beep_code = BeepCode {
         source: config.input_mp3.to_string_lossy().to_string(),
@@ -116,5 +163,18 @@ mod tests {
         let tracks = notes_to_tracks("other", vec![vec![note(261.0)], vec![note(329.0)], vec![note(392.0)]]);
         let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, vec!["other_voice1", "other_voice2", "other_voice3"]);
+    }
+
+    #[test]
+    fn voice_limits_map_known_stems_and_reject_unknown() {
+        let limits = VoiceLimits {
+            vocals: 1,
+            bass: 1,
+            other: 2,
+        };
+        assert_eq!(limits.for_stem("vocals"), Some(1));
+        assert_eq!(limits.for_stem("bass"), Some(1));
+        assert_eq!(limits.for_stem("other"), Some(2));
+        assert_eq!(limits.for_stem("drums"), None);
     }
 }
