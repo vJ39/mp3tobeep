@@ -1,6 +1,6 @@
 /target
 /python/.venv
-/out
+/out*
 /.claude
 .DS_Store
 
